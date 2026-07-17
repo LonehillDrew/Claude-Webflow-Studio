@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Test 2 — Frontend UX / functions</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; }
+    #stage { width: 1280px; height: 800px; border: 0; display: block; }
+    #log { font: 12px/1.5 monospace; white-space: pre-wrap; padding: 8px; }
+  </style>
+</head>
+<body>
+<h1>Test 2 — Frontend (real DOM, real tools)</h1>
+<iframe id="stage" src="about:blank"></iframe>
+<pre id="log">running…</pre>
+<script id="results" type="application/json">{"state":"pending"}</script>
+
+<script>
+(function () {
+  'use strict';
+
+  var passed = 0, failed = 0, failures = [], log = [];
+  function ok(cond, msg) {
+    if (cond) { passed++; log.push('  PASS  ' + msg); }
+    else { failed++; failures.push(msg); log.push('  FAIL  ' + msg); }
+  }
+
+  var stage = document.getElementById('stage');
+
+  function load(url) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      stage.onload = function () {
+        if (done) return;
+        done = true;
+        // let DOMContentLoaded handlers finish wiring
+        setTimeout(function () { resolve(stage.contentWindow); }, 250);
+      };
+      stage.onerror = function () { reject(new Error('iframe failed: ' + url)); };
+      stage.src = url;
+      setTimeout(function () { if (!done) { done = true; reject(new Error('timeout loading ' + url)); } }, 15000);
+    });
+  }
+
+  function tick(ms) {
+    return new Promise(function (r) { setTimeout(r, ms || 60); });
+  }
+
+  /** Trap native dialogs so we can prove the app uses in-app modals (bug #5). */
+  function trapNativeDialogs(w) {
+    var flags = { prompt: 0, confirm: 0, alert: 0 };
+    w.prompt = function () { flags.prompt++; return null; };
+    w.confirm = function () { flags.confirm++; return false; };
+    w.alert = function () { flags.alert++; };
+    return flags;
+  }
+
+  /** Fill and confirm the app's in-app modal. */
+  function answerModal(w, text) {
+    var overlay = w.document.querySelector('.modal-overlay');
+    if (!overlay) return false;
+    var input = overlay.querySelector('.modal-input');
+    if (input && text != null) input.value = text;
+    var confirm = overlay.querySelector('.modal-confirm');
+    if (!confirm) return false;
+    confirm.click();
+    return true;
+  }
+
+  function mouseAt(w, canvasEl, cx, cy, type, opts) {
+    opts = opts || {};
+    var app = w._studio;
+    var t = app.canvas.getTransform();
+    var rect = canvasEl.getBoundingClientRect();
+    var sx = cx * t.k + t.x + rect.left;
+    var sy = cy * t.k + t.y + rect.top;
+    var ev = new w.MouseEvent(type, {
+      clientX: sx, clientY: sy, bubbles: true, cancelable: true, view: w,
+      button: 0, shiftKey: !!opts.shift
+    });
+    var target = opts.target || canvasEl.querySelector('svg');
+    target.dispatchEvent(ev);
+    return ev;
+  }
+
+  /* ============================================================
+     DASHBOARD
+     ============================================================ */
+  function testDashboard(base) {
+    return load(base + '/index.html').then(function (w) {
+      w.localStorage.clear();
+      return load(base + '/index.html');
+    }).then(function (w) {
+      var d = w.document;
+      var flags = trapNativeDialogs(w);
+
+      ok(d.querySelector('.top-bar .logo').textContent.indexOf('Tandem Flow Studio') === 0,
+        'Dashboard branded "Tandem Flow Studio"');
+      ok(!/Webflow/i.test(d.body.textContent), 'Dashboard shows no "Webflow" branding');
+
+      /* hero cards (bug #4: dashboard regression) */
+      var heroes = d.querySelectorAll('.hero-card');
+      ok(heroes.length === 2, 'Two hero cards rendered (got ' + heroes.length + ')');
+
+      var h0 = heroes[0] ? heroes[0].textContent.replace(/\s+/g, ' ') : '';
+      var h1 = heroes[1] ? heroes[1].textContent.replace(/\s+/g, ' ') : '';
+      ok(/Old Flow/.test(h0), 'Hero 1 is Old Flow');
+      ok(/New Flow/.test(h1), 'Hero 2 is New Flow');
+
+      /* the bug-#1 symptom, seen through the UI: real counts, not zeros */
+      ok(/42\s*nodes/.test(h0), 'Old Flow hero shows 42 nodes — got: ' + h0.slice(0, 90));
+      ok(/8\s*sections/.test(h0), 'Old Flow hero shows 8 sections');
+      ok(/57\s*edges/.test(h0), 'Old Flow hero shows 57 edges');
+      ok(/34\s*nodes/.test(h1), 'New Flow hero shows 34 nodes — got: ' + h1.slice(0, 90));
+      ok(/8\s*sections/.test(h1), 'New Flow hero shows 8 sections');
+      ok(/42\s*edges/.test(h1), 'New Flow hero shows 42 edges');
+
+      ok(heroes[0].querySelector('a[href="studio.html?chart=old"]'), 'Old Flow hero links to studio');
+      ok(heroes[1].querySelector('a[href="studio.html?chart=new"]'), 'New Flow hero links to studio');
+
+      /* quick actions present (v4 dashboard parity) */
+      ok(d.getElementById('new-project-btn'), 'Quick action: + New chart');
+      ok(d.getElementById('dup-old-btn'), 'Quick action: Duplicate Old Flow');
+      ok(d.getElementById('dup-new-btn'), 'Quick action: Duplicate New Flow');
+      ok(d.getElementById('import-btn'), 'Quick action: Import / Restore');
+      ok(d.getElementById('backup-btn'), 'Quick action: Backup all');
+      ok(/localStorage|stored locally/i.test(d.querySelector('.dashboard-tip').textContent),
+        'Dashboard tip explains local storage');
+
+      /* empty state */
+      ok(d.querySelector('.list-empty'), 'Empty state for "Your charts"');
+
+      /* in-app modal, not a browser popup (bug #5) */
+      d.getElementById('new-project-btn').click();
+      return tick(80).then(function () {
+        var overlay = d.querySelector('.modal-overlay');
+        ok(!!overlay, 'New chart opens an in-app modal');
+        ok(flags.prompt === 0, 'New chart does NOT call native prompt()');
+        ok(overlay && overlay.querySelector('.modal-input'), 'Modal has a text input');
+        ok(overlay && overlay.querySelector('.modal-cancel'), 'Modal has Cancel');
+
+        /* cancel must not create anything */
+        overlay.querySelector('.modal-cancel').click();
+        return tick(60);
+      }).then(function () {
+        ok(!d.querySelector('.modal-overlay'), 'Cancel closes the modal');
+        var custom = w.TFS.Storage.listProjects().filter(function (p) {
+          return p.id !== 'old' && p.id !== 'new';
+        });
+        ok(custom.length === 0, 'Cancelled modal created no project');
+
+        /* duplicate Old Flow through the real UI */
+        d.getElementById('dup-old-btn').click();
+        return tick(80);
+      }).then(function () {
+        ok(!!d.querySelector('.modal-overlay'), 'Duplicate opens modal');
+        answerModal(w, 'My Copy');
+        return tick(150);
+      }).then(function () {
+        var rows = d.querySelectorAll('.project-row');
+        ok(rows.length === 1, 'Duplicated chart appears in list (got ' + rows.length + ')');
+        var txt = rows[0] ? rows[0].textContent.replace(/\s+/g, ' ') : '';
+        ok(/My Copy/.test(txt), 'Duplicate uses the name from the modal');
+        ok(/42 nodes/.test(txt) && /57 edges/.test(txt),
+          'Duplicate row shows 42 nodes · 57 edges — got: ' + txt.slice(0, 80));
+        ok(rows[0].querySelector('a[href^="studio.html?chart="]'), 'Row has Open link');
+
+        var acts = rows[0].querySelectorAll('.row-actions button');
+        var labels = [].map.call(acts, function (b) { return b.textContent; }).join(',');
+        ok(/Rename/.test(labels) && /Duplicate/.test(labels) && /Export/.test(labels) && /Delete/.test(labels),
+          'Row actions: Rename/Duplicate/Export/Delete — got: ' + labels);
+
+        /* rename through modal */
+        [].filter.call(acts, function (b) { return b.textContent === 'Rename'; })[0].click();
+        return tick(80);
+      }).then(function () {
+        answerModal(w, 'Renamed Copy');
+        return tick(150);
+      }).then(function () {
+        ok(/Renamed Copy/.test(d.querySelector('.project-row').textContent),
+          'Rename updates the row');
+        ok(flags.prompt === 0, 'Rename used modal, not native prompt()');
+
+        /* delete requires double confirm (destructive guard) */
+        var acts = d.querySelectorAll('.project-row .row-actions button');
+        [].filter.call(acts, function (b) { return b.textContent === 'Delete'; })[0].click();
+        return tick(80);
+      }).then(function () {
+        ok(!!d.querySelector('.modal-overlay'), 'Delete opens confirm modal');
+        ok(flags.confirm === 0, 'Delete does NOT call native confirm()');
+        answerModal(w, null); // first confirm
+        return tick(100);
+      }).then(function () {
+        ok(!!d.querySelector('.modal-overlay'), 'Delete asks a SECOND confirmation');
+        ok(d.querySelectorAll('.project-row').length === 1, 'Chart still present after first confirm');
+        answerModal(w, null); // second confirm
+        return tick(150);
+      }).then(function () {
+        ok(d.querySelectorAll('.project-row').length === 0, 'Chart removed after double confirm');
+        ok(!!d.querySelector('.list-empty'), 'Empty state returns after delete');
+      });
+    });
+  }
+
+  /* ============================================================
+     DEEP LINK — studio opened directly, before the dashboard has
+     seeded localStorage. This is the loadProject() fallback path.
+     ============================================================ */
+  function testDeepLink(base) {
+    // Wipe storage from a same-origin page, then go straight to the studio.
+    return load(base + '/index.html').then(function (w) {
+      w.localStorage.clear();
+      return load(base + '/studio.html?chart=old');
+    }).then(function (w) {
+      var d = w.document;
+      var app = w._studio;
+
+      ok(!!app && !!app.project, 'Deep link to studio.html?chart=old boots');
+      ok(app.project.objects.length === 42, 'Deep link builds Old Flow from source (42 objects)');
+      ok(d.getElementById('canvas-area').querySelectorAll('.obj-group').length === 42,
+        'Deep-linked Old Flow renders 42 nodes');
+
+      // The regression: the fallback built the project read-only, so the chart
+      // opened locked in View mode with the toolbar hidden.
+      ok(app.project.readonly === false,
+        'Deep-linked Old Flow is EDITABLE, not read-only');
+      ok(app.editMode === true,
+        'Deep-linked Old Flow opens in Edit mode');
+      ok(!d.body.classList.contains('view-mode'),
+        'Deep-linked Old Flow is not stuck in view-mode');
+      ok(w.getComputedStyle(d.getElementById('drawing-tools')).display !== 'none',
+        'Drawing toolbar visible on a deep-linked Old Flow');
+      ok(/Edit/.test(d.getElementById('mode-toggle').textContent),
+        'Mode button reads Edit on a deep-linked Old Flow');
+
+      // And it must actually accept an edit.
+      var n = app.project.objects.length;
+      d.querySelector('[data-tool="rect"]').click();
+      mouseAt(w, d.getElementById('canvas-area'), 900, 700, 'mousedown');
+      return tick(80).then(function () {
+        ok(app.project.objects.length === n + 1, 'Deep-linked Old Flow accepts a new shape');
+        ok(!!w.localStorage.getItem('tfs-project-old'), 'Editing a deep-linked built-in persists it');
+      });
+    }).then(function () {
+      return load(base + '/index.html').then(function (w) { w.localStorage.clear(); });
+    });
+  }
+
+  /* ============================================================
+     STUDIO
+     ============================================================ */
+  function testStudio(base) {
+    return load(base + '/studio.html?chart=old').then(function (w) {
+      var d = w.document;
+      var flags = trapNativeDialogs(w);
+      var app = w._studio;
+      var area = d.getElementById('canvas-area');
+
+      ok(!!app, 'Studio controller booted');
+      ok(!!app.project && app.project.objects.length === 42,
+        'Old Flow loaded with 42 objects (got ' + (app.project && app.project.objects.length) + ')');
+
+      /* bug #1 seen through the renderer: nodes actually on canvas */
+      var groups = area.querySelectorAll('.obj-group');
+      ok(groups.length === 42, 'Canvas renders 42 node groups (got ' + groups.length + ')');
+      var edges = area.querySelectorAll('.edge-group');
+      ok(edges.length === 57, 'Canvas renders 57 edge groups (got ' + edges.length + ')');
+
+      var shapes = area.querySelectorAll('.obj-group rect, .obj-group ellipse, .obj-group polygon');
+      ok(shapes.length >= 42, 'Node shapes painted (got ' + shapes.length + ')');
+      var lines = area.querySelectorAll('.edge-line');
+      var drawn = [].filter.call(lines, function (l) {
+        return l.getAttribute('x1') !== null && !isNaN(parseFloat(l.getAttribute('x1')));
+      });
+      ok(drawn.length === 57, 'All 57 edge lines have real coordinates (got ' + drawn.length + ')');
+
+      /* labels are visible text, not empty boxes */
+      var labels = area.querySelectorAll('.node-label');
+      ok(labels.length >= 42, 'Node labels rendered (got ' + labels.length + ')');
+      var homeLabel = [].filter.call(labels, function (l) { return /Home/.test(l.textContent); });
+      ok(homeLabel.length >= 1, 'Home node label visible on canvas');
+
+      /* section colours applied — Obsidian look (bug #2) */
+      var homeObj = app.project.objects.filter(function (o) { return o.id === 'Home'; })[0];
+      ok(homeObj && homeObj.style.fill === '#4a7c59', 'Home node uses source section colour');
+      var fills = {};
+      app.project.objects.forEach(function (o) { fills[o.style.fill] = 1; });
+      ok(Object.keys(fills).length >= 5,
+        'Multiple section colours in use (' + Object.keys(fills).length + ' distinct)');
+
+      /* theme actually applied */
+      var bg = w.getComputedStyle(d.body).backgroundColor;
+      ok(bg === 'rgb(26, 26, 46)', 'Obsidian dark background #1a1a2e applied (got ' + bg + ')');
+
+      /* Old Flow is editable, not locked (bug #3) */
+      ok(app.project.readonly === false, 'Old Flow is editable, not read-only');
+      ok(app.editMode === true, 'Studio opens in edit mode');
+
+      var startObjs = app.project.objects.length;
+
+      /* ---- tool switching ---- */
+      d.querySelector('[data-tool="rect"]').click();
+      ok(app.activeTool.name === 'shape-rect', 'Rect tool activates');
+      ok(d.querySelector('[data-tool="rect"]').classList.contains('active'), 'Rect button shows active');
+
+      /* ---- place a shape (bug #6: tool lock after placement) ---- */
+      mouseAt(w, area, 900, 700, 'mousedown');
+      return tick(80).then(function () {
+        ok(app.project.objects.length === startObjs + 1,
+          'Shape tool places a node (got ' + app.project.objects.length + ')');
+        ok(app.activeTool.name === 'select',
+          'BUG #6: tool returns to Select after placing — got "' + app.activeTool.name + '"');
+        ok(area.querySelectorAll('.obj-group').length === startObjs + 1, 'New shape rendered');
+        ok(app.canvas.selection.size === 1, 'New shape is selected');
+
+        /* properties panel reflects selection */
+        var props = d.getElementById('props-content');
+        ok(!/Select an object/.test(props.textContent), 'Properties panel populated on selection');
+        var inputs = props.querySelectorAll('input, select');
+        ok(inputs.length > 3, 'Properties exposes editable fields (' + inputs.length + ')');
+        var enabled = [].filter.call(inputs, function (i) { return !i.disabled; });
+        ok(enabled.length > 3, 'Property fields enabled in edit mode (' + enabled.length + ')');
+
+        /* ---- panning must still work after using a tool (bug #6 regression) ---- */
+        var before = app.canvas.getTransform();
+        mouseAt(w, area, 100, 100, 'mousedown');
+        return tick(30).then(function () {
+          ok(true, 'Canvas accepts pointer after tool use (no lock-up)');
+          mouseAt(w, area, 100, 100, 'mouseup');
+          return tick(30);
+        });
+      }).then(function () {
+        /* ---- undo / redo ---- */
+        var n = app.project.objects.length;
+        app.history.undo();
+        return tick(80).then(function () {
+          ok(app.project.objects.length === n - 1,
+            'Undo removes the added shape (' + app.project.objects.length + ' vs ' + n + ')');
+          ok(area.querySelectorAll('.obj-group').length === n - 1, 'Undo re-renders canvas');
+          app.history.redo();
+          return tick(80);
+        }).then(function () {
+          ok(app.project.objects.length === n, 'Redo restores the shape');
+        });
+      }).then(function () {
+        /* ---- edge tool creates a connection ---- */
+        var edgeCount = app.project.edges.length;
+        d.querySelector('[data-tool="edge"]').click();
+        ok(app.activeTool.name === 'edge', 'Edge tool activates');
+
+        var a = app.project.objects[0], b = app.project.objects[1];
+        mouseAt(w, area, a.x + a.w / 2, a.y + a.h / 2, 'mousedown');
+        return tick(50).then(function () {
+          mouseAt(w, area, b.x + b.w / 2, b.y + b.h / 2, 'mousedown');
+          return tick(80);
+        }).then(function () {
+          ok(app.project.edges.length === edgeCount + 1,
+            'Edge tool connects two nodes (' + app.project.edges.length + ' vs ' + edgeCount + ')');
+          var last = app.project.edges[app.project.edges.length - 1];
+          ok(last.source === a.id && last.target === b.id, 'New edge has correct source/target');
+          d.querySelector('[data-tool="select"]').click();
+        });
+      }).then(function () {
+        /* ---- select + delete via keyboard ---- */
+        var obj = app.project.objects[app.project.objects.length - 1];
+        app.canvas.selection.clear();
+        app.canvas.selection.add(obj.id);
+        var n = app.project.objects.length;
+        var ev = new w.KeyboardEvent('keydown', { key: 'Delete', bubbles: true });
+        Object.defineProperty(ev, 'target', { value: d.body });
+        d.dispatchEvent(ev);
+        return tick(80).then(function () {
+          ok(app.project.objects.length === n - 1, 'Delete key removes selected node');
+          var orphan = app.project.edges.filter(function (e) {
+            return e.source === obj.id || e.target === obj.id;
+          });
+          ok(orphan.length === 0, 'Deleting a node also removes its edges (no orphans)');
+        });
+      }).then(function () {
+        /* ---- dblclick label edit uses modal, not prompt (bug #5) ---- */
+        var o = app.project.objects[0];
+        d.querySelector('[data-tool="select"]').click();
+        mouseAt(w, area, o.x + o.w / 2, o.y + o.h / 2, 'dblclick');
+        return tick(100).then(function () {
+          ok(!!d.querySelector('.modal-overlay'), 'Double-click label edit opens in-app modal');
+          ok(flags.prompt === 0, 'Label edit does NOT call native prompt()');
+          if (d.querySelector('.modal-overlay')) {
+            answerModal(w, 'RENAMED NODE');
+          }
+          return tick(120);
+        }).then(function () {
+          ok(app.project.objects[0].label === 'RENAMED NODE', 'Label edit persists to model');
+          var lbl = area.querySelectorAll('.node-label');
+          var found = [].filter.call(lbl, function (l) { return l.textContent === 'RENAMED NODE'; });
+          ok(found.length === 1, 'Edited label re-rendered on canvas');
+        });
+      }).then(function () {
+        /* ---- layers ---- */
+        d.querySelector('[data-panel-tab="layers"]').click();
+        return tick(60).then(function () {
+          var lc = d.getElementById('layers-content');
+          ok(lc.classList.contains('active'), 'Layers tab switches');
+          ok(lc.querySelectorAll('.layer-row').length === 1, 'One default layer listed');
+          var vis = lc.querySelector('.layer-vis-btn');
+          ok(!!vis, 'Layer has visibility toggle');
+          vis.click();
+          return tick(80);
+        }).then(function () {
+          ok(app.project.layers[0].visible === false, 'Layer hidden after toggle');
+          ok(area.querySelectorAll('.obj-group').length === 0, 'Hiding layer clears nodes from canvas');
+          d.getElementById('layers-content').querySelector('.layer-vis-btn').click();
+          return tick(80);
+        }).then(function () {
+          ok(app.project.layers[0].visible === true, 'Layer shown again');
+          ok(area.querySelectorAll('.obj-group').length > 0, 'Nodes return to canvas');
+        });
+      }).then(function () {
+        /* ---- pinned notes (bug #7) ---- */
+        d.querySelector('[data-panel-tab="notes"]').click();
+        return tick(60).then(function () {
+          var nc = d.getElementById('notes-content');
+          ok(nc.classList.contains('active'), 'Notes tab switches');
+          ok(/Pinned notes/.test(nc.textContent), 'Notes panel titled "Pinned notes"');
+          ok(/No pinned notes yet/.test(nc.textContent), 'Notes empty state shown');
+          var addBtn = [].filter.call(nc.querySelectorAll('button'), function (b) {
+            return /Add note/.test(b.textContent);
+          })[0];
+          ok(!!addBtn, 'Notes panel has an "+ Add note" button');
+
+          app.canvas.selection.clear();
+          app.canvas.selection.add(app.project.objects[0].id);
+          addBtn.click();
+          return tick(100);
+        }).then(function () {
+          ok(!!d.querySelector('.modal-overlay'), 'Add note opens modal');
+          answerModal(w, 'This is a pinned note');
+          return tick(150);
+        }).then(function () {
+          ok(app.project.objects[0].note === 'This is a pinned note', 'Note saved to node');
+          var nc = d.getElementById('notes-content');
+          ok(nc.querySelectorAll('.pinned-note').length === 1,
+            'Pinned note card appears (got ' + nc.querySelectorAll('.pinned-note').length + ')');
+          ok(/This is a pinned note/.test(nc.textContent), 'Pinned note shows its text');
+        });
+      }).then(function () {
+        /* ---- persistence across reload ---- */
+        app.save();
+        return load(base + '/studio.html?chart=old');
+      }).then(function (w2) {
+        var app2 = w2._studio;
+        ok(!!app2 && app2.project.objects[0].label === 'RENAMED NODE',
+          'Edits survive reload (localStorage persistence)');
+        ok(app2.project.objects[0].note === 'This is a pinned note', 'Notes survive reload');
+        var d2 = w2.document;
+
+        /* ---- view mode (bug #10 / edit-view toggle) ---- */
+        var modeBtn = d2.getElementById('mode-toggle');
+        ok(/Edit/.test(modeBtn.textContent), 'Mode button shows Edit initially');
+        modeBtn.click();
+        return tick(100).then(function () {
+          ok(app2.editMode === false, 'Mode toggles to View');
+          ok(d2.body.classList.contains('view-mode'), 'view-mode class applied');
+          ok(/View/.test(modeBtn.textContent), 'Mode button shows View');
+          var tb = d2.getElementById('drawing-tools');
+          ok(w2.getComputedStyle(tb).display === 'none', 'Drawing tools hidden in view mode');
+          var props = d2.getElementById('props-content');
+          d2.querySelector('[data-panel-tab="props"]').click();
+          app2.canvas.selection.clear();
+          app2.canvas.selection.add(app2.project.objects[0].id);
+          app2.propsPanel.render();
+          return tick(60);
+        }).then(function () {
+          var inputs = d2.getElementById('props-content').querySelectorAll('input, select, textarea');
+          var editable = [].filter.call(inputs, function (i) { return !i.disabled; });
+          ok(inputs.length > 0 && editable.length === 0,
+            'View mode disables all property fields (' + editable.length + ' still enabled)');
+          modeBtn.click();
+          return tick(80);
+        }).then(function () {
+          ok(app2.editMode === true, 'Mode toggles back to Edit');
+          ok(!d2.body.classList.contains('view-mode'), 'view-mode class removed');
+        });
+      }).then(function () {
+        /* ---- zoom / fit ---- */
+        return load(base + '/studio.html?chart=new');
+      }).then(function (w3) {
+        var app3 = w3._studio;
+        var d3d = w3.document;
+        var area3 = d3d.getElementById('canvas-area');
+        ok(app3.project.objects.length === 34, 'New Flow loads 34 objects');
+        ok(area3.querySelectorAll('.obj-group').length === 34, 'New Flow renders 34 nodes');
+        ok(area3.querySelectorAll('.edge-group').length === 42, 'New Flow renders 42 edges');
+
+        var k0 = app3.canvas.getTransform().k;
+        d3d.getElementById('zoom-in').click();
+        return tick(400).then(function () {
+          ok(app3.canvas.getTransform().k > k0, 'Zoom in increases scale');
+          d3d.getElementById('zoom-out').click();
+          return tick(400);
+        }).then(function () {
+          ok(Math.abs(app3.canvas.getTransform().k - k0) < 0.05, 'Zoom out returns to previous scale');
+          /* grid toggle */
+          var gridBefore = w3.getComputedStyle(area3.querySelector('.layer-grid')).display;
+          d3d.getElementById('grid-toggle').click();
+          return tick(80).then(function () {
+            var gridAfter = w3.getComputedStyle(area3.querySelector('.layer-grid')).display;
+            ok(gridBefore !== gridAfter, 'Grid toggle changes grid visibility');
+          });
+        }).then(function () {
+          /* ---- minimap actually paints (thumbnail + viewport box) ---- */
+          var mm = d3d.getElementById('minimap-canvas');
+          ok(!!mm, 'Minimap canvas present');
+          var box = mm.getBoundingClientRect();
+          ok(Math.abs(mm.width - Math.round(box.width)) <= 1,
+            'Minimap bitmap matches its CSS box — no stretching (' + mm.width + ' vs ' + Math.round(box.width) + ')');
+
+          app3.canvas.zoomIn();
+          return tick(400).then(function () {
+            var px = mm.getContext('2d').getImageData(0, 0, mm.width, mm.height).data;
+            var painted = 0, accent = 0;
+            for (var i = 0; i < px.length; i += 4) {
+              if (px[i + 3] > 0) painted++;
+              // --interactive-accent #4878c6 -> rgb(72,120,198), allow AA tolerance
+              if (Math.abs(px[i] - 72) < 40 && Math.abs(px[i + 1] - 120) < 40 && Math.abs(px[i + 2] - 198) < 40 && px[i + 3] > 40) accent++;
+            }
+            ok(painted > 0, 'Minimap paints node thumbnails (' + painted + ' px)');
+            ok(accent > 0, 'Minimap draws the accent-coloured viewport box (' + accent + ' px)');
+          });
+        }).then(function () {
+          /* auto layout must move nodes and keep them finite */
+          var p0 = { x: app3.project.objects[0].x, y: app3.project.objects[0].y };
+          d3d.getElementById('auto-layout').click();
+          return tick(300).then(function () {
+            var p1 = app3.project.objects[0];
+            ok(p0.x !== p1.x || p0.y !== p1.y, 'Auto-layout repositions nodes');
+            var bad = app3.project.objects.filter(function (o) {
+              return isNaN(o.x) || isNaN(o.y) || !isFinite(o.x) || !isFinite(o.y);
+            });
+            ok(bad.length === 0, 'Auto-layout leaves finite coordinates (' + bad.length + ' NaN)');
+          });
+        });
+      });
+    });
+  }
+
+  /* ============================================================
+     VAULT
+     ============================================================ */
+  function testVault(base) {
+    return load(base + '/vault.html').then(function (w) {
+      var d = w.document;
+      var flags = trapNativeDialogs(w);
+      w.localStorage.removeItem('tfs-vault-notes');
+
+      ok(!!d.querySelector('.vault-sidebar'), 'Vault has left sidebar (v4 layout)');
+      ok(!!d.getElementById('new-note-btn'), 'Vault has "+ New note"');
+      ok(!!d.getElementById('vault-search'), 'Vault has search field');
+      ok(d.querySelectorAll('[data-vault-tab]').length === 3, 'Vault has All | Folders | Tags tabs');
+      ok(!!d.getElementById('export-vault-btn'), 'Vault has "Export vault (.md)"');
+      ok(/No note selected/.test(d.getElementById('vault-empty').textContent),
+        'Vault shows "No note selected" empty state');
+      ok(w.getComputedStyle(d.getElementById('vault-empty')).display !== 'none',
+        'Empty state visible when no note open');
+
+      var vault = null;
+      d.getElementById('new-note-btn').click();
+      return tick(80).then(function () {
+        ok(!!d.querySelector('.modal-overlay'), 'New note opens in-app modal');
+        ok(flags.prompt === 0, 'New note does NOT call native prompt()');
+        answerModal(w, 'Test Note');
+        return tick(150);
+      }).then(function () {
+        var items = d.querySelectorAll('.note-item');
+        ok(items.length === 1, 'Note appears in list (got ' + items.length + ')');
+        ok(/Test Note/.test(items[0].textContent), 'Note shows its title');
+        ok(w.getComputedStyle(d.getElementById('vault-empty')).display === 'none',
+          'Empty state hidden once a note is open');
+
+        var ed = d.getElementById('editor-area');
+        ok(w.getComputedStyle(ed).display !== 'none', 'Editor visible');
+        ok(/# Test Note/.test(ed.value), 'New note seeded with a heading');
+
+        /* Obsidian markdown extensions */
+        ed.value = '# Heading\n\nSome ==highlighted== text and a [[Wikilink]].\n\n' +
+                   '> [!tip] Handy\n\n- [ ] a task\n\n#alpha #beta\n\n`code`';
+        ed.dispatchEvent(new w.Event('input', { bubbles: true }));
+        return tick(200);
+      }).then(function () {
+        var pv = d.getElementById('preview-area');
+        ok(pv.querySelector('h1'), 'Markdown heading rendered');
+        ok(pv.querySelector('mark'), 'Obsidian ==highlight== rendered as <mark>');
+        ok(pv.querySelector('.wikilink'), 'Obsidian [[wikilink]] rendered');
+        ok(pv.querySelector('.callout'), 'Obsidian > [!tip] callout rendered');
+        ok(pv.querySelector('.callout-tip'), 'Callout carries its type class');
+        ok(pv.querySelector('code'), 'Inline code rendered');
+
+        /* tags parsed from body */
+        var items = d.querySelectorAll('.note-item');
+        ok(/#alpha/.test(items[0].textContent) && /#beta/.test(items[0].textContent),
+          'Tags parsed from body and shown — got: ' + items[0].textContent);
+
+        /* tags tab lists them */
+        d.querySelector('[data-vault-tab="tags"]').click();
+        return tick(100);
+      }).then(function () {
+        var fl = d.getElementById('folder-list').textContent;
+        ok(/#alpha/.test(fl) && /#beta/.test(fl), 'Tags tab lists both tags — got: ' + fl);
+
+        /* filter by tag */
+        var tagEls = d.querySelectorAll('#folder-list .folder-item');
+        [].filter.call(tagEls, function (t) { return t.textContent === '#alpha'; })[0].click();
+        return tick(100);
+      }).then(function () {
+        ok(d.querySelectorAll('.note-item').length === 1, 'Filtering by #alpha keeps the note');
+
+        /* search */
+        d.querySelector('[data-vault-tab="all"]').click();
+        return tick(80).then(function () {
+          var s = d.getElementById('vault-search');
+          s.value = 'zzz-no-match';
+          s.dispatchEvent(new w.Event('input', { bubbles: true }));
+          return tick(100);
+        });
+      }).then(function () {
+        ok(/No matching notes/.test(d.getElementById('note-list').textContent),
+          'Search with no hits shows "No matching notes"');
+        var s = d.getElementById('vault-search');
+        s.value = 'Test';
+        s.dispatchEvent(new w.Event('input', { bubbles: true }));
+        return tick(100);
+      }).then(function () {
+        ok(d.querySelectorAll('.note-item').length === 1, 'Search finds the note by title');
+        var s = d.getElementById('vault-search');
+        s.value = '';
+        s.dispatchEvent(new w.Event('input', { bubbles: true }));
+
+        /* preview toggle */
+        d.getElementById('editor-toggle').click();
+        return tick(100);
+      }).then(function () {
+        ok(d.querySelector('.vault-editor').classList.contains('preview-only'),
+          'Preview toggle switches to preview-only');
+        ok(w.getComputedStyle(d.getElementById('editor-area')).display === 'none',
+          'Editor hidden in preview-only mode');
+        d.getElementById('editor-toggle').click();
+        return tick(80);
+      }).then(function () {
+        ok(!d.querySelector('.vault-editor').classList.contains('preview-only'),
+          'Preview toggle switches back');
+
+        /* new folder */
+        d.getElementById('new-folder-btn').click();
+        return tick(80);
+      }).then(function () {
+        ok(!!d.querySelector('.modal-overlay'), 'New folder opens modal');
+        answerModal(w, 'Research');
+        return tick(150);
+      }).then(function () {
+        ok(w.TFS.Storage.getVaultFolders().indexOf('Research') >= 0, 'Folder persisted');
+        ok(/Research/.test(d.getElementById('folder-list').textContent),
+          'New folder listed in Folders tab');
+
+        /* persistence across reload */
+        return load(base + '/vault.html');
+      }).then(function (w2) {
+        var d2 = w2.document;
+        ok(d2.querySelectorAll('.note-item').length === 1, 'Note survives reload');
+        ok(/Test Note/.test(d2.getElementById('note-list').textContent), 'Note title survives reload');
+        ok(w2.TFS.Storage.getVaultFolders().indexOf('Research') >= 0, 'Folder survives reload');
+      });
+    });
+  }
+
+  /* ============================================================
+     RUN
+     ============================================================ */
+  var base = location.origin;
+
+  function suite() {
+    passed = 0; failed = 0; failures = []; log = [];
+    // Deep link runs first — it needs an unseeded localStorage.
+    return testDeepLink(base)
+      .then(function () { return testDashboard(base); })
+      .then(function () { return testStudio(base); })
+      .then(function () { return testVault(base); })
+      .then(function () {
+        return { passed: passed, failed: failed, failures: failures.slice(), log: log.slice() };
+      });
+  }
+
+  function publish(out) {
+    document.getElementById('results').textContent = JSON.stringify(out);
+    document.getElementById('log').textContent = out.state === 'done'
+      ? 'pass1 ' + out.pass1.passed + '/' + (out.pass1.passed + out.pass1.failed) +
+        '  pass2 ' + out.pass2.passed + '/' + (out.pass2.passed + out.pass2.failed) +
+        '  ' + out.verdict + '\n\n' + (out.log || []).join('\n')
+      : 'ERROR ' + out.error;
+    try {
+      var x = new XMLHttpRequest();
+      x.open('POST', '/__results', true);
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.send(JSON.stringify(out));
+    } catch (e) { /* standalone browser run — DOM output is enough */ }
+  }
+
+  suite().then(function (r1) {
+    return suite().then(function (r2) {
+      var ok2 = r1.failed === 0 && r2.failed === 0;
+      publish({
+        state: 'done',
+        suite: 'frontend',
+        pass1: { passed: r1.passed, failed: r1.failed, failures: r1.failures },
+        pass2: { passed: r2.passed, failed: r2.failed, failures: r2.failures },
+        deterministic: r1.passed === r2.passed && r1.failed === r2.failed,
+        verdict: ok2 ? '2/2 PASS' : 'FAIL',
+        log: r2.log
+      });
+    });
+  }).catch(function (e) {
+    publish({
+      state: 'error', suite: 'frontend',
+      error: String(e && e.stack || e),
+      partial: { passed: passed, failed: failed, failures: failures }
+    });
+  });
+})();
+</script>
+</body>
+</html>

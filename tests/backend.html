@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Test 1 — Backend</title>
+</head>
+<body>
+<h1>Test 1 — Backend (real module execution)</h1>
+<pre id="log">running…</pre>
+<script id="results" type="application/json">{"state":"pending"}</script>
+
+<!-- Real application modules, executed as the browser executes them -->
+<script src="../assets/js/data-old.js"></script>
+<script src="../assets/js/data-new.js"></script>
+<script src="../assets/js/storage.js"></script>
+
+<script>
+(function () {
+  'use strict';
+  var passed = 0, failed = 0, failures = [], log = [];
+
+  /**
+   * Export helpers call anchor.click() to trigger a browser download. In headless
+   * Chrome that starts a real download and stalls the load event, so --dump-dom
+   * never returns. Capture the clicks instead — exportBackup still returns its
+   * payload, which is what we assert on.
+   */
+  var downloads = [];
+  HTMLAnchorElement.prototype.click = function () {
+    downloads.push({ download: this.download, href: this.href });
+  };
+
+  function ok(cond, msg) {
+    if (cond) { passed++; log.push('  PASS  ' + msg); }
+    else { failed++; failures.push(msg); log.push('  FAIL  ' + msg); }
+  }
+
+  function run() {
+    localStorage.clear();
+    passed = 0; failed = 0; failures = []; log = [];
+
+    var S = window.TFS && window.TFS.Storage;
+    var OLD = window.TANDEM_OLD_FLOW, NEW = window.TANDEM_NEW_FLOW;
+
+    /* ---- module surface ---- */
+    ok(!!S, 'TFS.Storage module loaded');
+    ok(!!OLD && !!NEW, 'Both source flows loaded');
+
+    /* ---- source data integrity (codex spec) ---- */
+    ok(OLD.nodes.length === 42, 'Old Flow 42 nodes (got ' + OLD.nodes.length + ')');
+    ok(OLD.sections.length === 8, 'Old Flow 8 sections (got ' + OLD.sections.length + ')');
+    ok(OLD.edges.length === 57, 'Old Flow 57 edges (got ' + OLD.edges.length + ')');
+    ok(NEW.nodes.length === 34, 'New Flow 34 nodes (got ' + NEW.nodes.length + ')');
+    ok(NEW.sections.length === 8, 'New Flow 8 sections (got ' + NEW.sections.length + ')');
+    ok(NEW.edges.length === 42, 'New Flow 42 edges (got ' + NEW.edges.length + ')');
+
+    /* ---- source format contract (bug #1 root cause) ---- */
+    ok(!OLD.sections[0].nodes, 'Sections do NOT nest nodes (flat model)');
+    ok(typeof OLD.nodes[0].section === 'string', 'Nodes carry section id string');
+    ok(Array.isArray(OLD.edges[0]), 'Old edges are arrays not objects');
+    ok(Array.isArray(NEW.edges[0]), 'New edges are arrays not objects');
+
+    /* every node references a real section */
+    var secIds = {};
+    OLD.sections.forEach(function (s) { secIds[s.id] = 1; });
+    var orphanOld = OLD.nodes.filter(function (n) { return !secIds[n.section]; });
+    ok(orphanOld.length === 0, 'Old: every node maps to a real section (' + orphanOld.length + ' orphans)');
+
+    var secIdsN = {};
+    NEW.sections.forEach(function (s) { secIdsN[s.id] = 1; });
+    var orphanNew = NEW.nodes.filter(function (n) { return !secIdsN[n.section]; });
+    ok(orphanNew.length === 0, 'New: every node maps to a real section (' + orphanNew.length + ' orphans)');
+
+    /* every edge endpoint exists in nodes */
+    var nodeIds = {};
+    OLD.nodes.forEach(function (n) { nodeIds[n.id] = 1; });
+    var badOld = OLD.edges.filter(function (e) { return !nodeIds[e[0]] || !nodeIds[e[1]]; });
+    ok(badOld.length === 0, 'Old: all 57 edges reference real nodes (' + badOld.length + ' bad)');
+
+    var nodeIdsN = {};
+    NEW.nodes.forEach(function (n) { nodeIdsN[n.id] = 1; });
+    var badNew = NEW.edges.filter(function (e) { return !nodeIdsN[e[0]] || !nodeIdsN[e[1]]; });
+    ok(badNew.length === 0, 'New: all 42 edges reference real nodes (' + badNew.length + ' bad)');
+
+    /* ---- _builtIn: THE critical conversion (bug #1) ---- */
+    var bOld = S._builtIn('old', true);
+    var bNew = S._builtIn('new', true);
+    ok(!!bOld && !!bNew, '_builtIn returns projects');
+    ok(bOld.objects.length === 42, '_builtIn old -> 42 objects (got ' + bOld.objects.length + ')');
+    ok(bOld.edges.length === 57, '_builtIn old -> 57 edges (got ' + bOld.edges.length + ')');
+    ok(bNew.objects.length === 34, '_builtIn new -> 34 objects (got ' + bNew.objects.length + ')');
+    ok(bNew.edges.length === 42, '_builtIn new -> 42 edges (got ' + bNew.edges.length + ')');
+    ok(bOld.readonly === false, 'Old Flow editable, not read-only (decision #3)');
+    ok(bNew.readonly === false, 'New Flow editable, not read-only (decision #3)');
+
+    /* no dangling edges after conversion */
+    var oIds = {};
+    bOld.objects.forEach(function (o) { oIds[o.id] = 1; });
+    var dang = bOld.edges.filter(function (e) { return !oIds[e.source] || !oIds[e.target]; });
+    ok(dang.length === 0, 'Converted old edges resolve to objects (' + dang.length + ' dangling)');
+
+    /* geometry + styling sanity — every object must be renderable */
+    var badGeom = bOld.objects.filter(function (o) {
+      return typeof o.x !== 'number' || typeof o.y !== 'number' ||
+             !(o.w > 0) || !(o.h > 0) || isNaN(o.x) || isNaN(o.y);
+    });
+    ok(badGeom.length === 0, 'All objects have finite numeric geometry (' + badGeom.length + ' bad)');
+
+    var noFill = bOld.objects.filter(function (o) { return !o.style || !o.style.fill; });
+    ok(noFill.length === 0, 'All objects have a fill colour (' + noFill.length + ' missing)');
+
+    var home = bOld.objects.filter(function (o) { return o.id === 'Home'; })[0];
+    ok(!!home && home.section === 'home', 'Home node mapped to home section');
+    ok(!!home && home.style.fill === '#4a7c59', 'Home takes section colour #4a7c59 from source');
+
+    /* every object assigned to an existing layer */
+    var layerIds = {};
+    bOld.layers.forEach(function (l) { layerIds[l.id] = 1; });
+    var badLayer = bOld.objects.filter(function (o) { return !layerIds[o.layerId]; });
+    ok(badLayer.length === 0, 'All objects on a real layer (' + badLayer.length + ' orphan)');
+
+    /* dashed/labelled edge meta survives conversion */
+    var dashedSrc = NEW.edges.filter(function (e) { return e[2] && e[2].dashed; });
+    if (dashedSrc.length) {
+      var dashedOut = bNew.edges.filter(function (e) { return e.style.dashed; });
+      ok(dashedOut.length === dashedSrc.length,
+        'Dashed edge meta preserved (' + dashedOut.length + '/' + dashedSrc.length + ')');
+      var labelled = bNew.edges.filter(function (e) { return e.label; });
+      ok(labelled.length >= 1, 'Edge labels preserved (' + labelled.length + ')');
+    } else {
+      ok(true, 'No dashed edges in source (skipped)');
+      ok(true, 'No edge labels in source (skipped)');
+    }
+
+    /* edge ids unique */
+    var seen = {}, dupEdge = 0;
+    bOld.edges.forEach(function (e) { if (seen[e.id]) dupEdge++; seen[e.id] = 1; });
+    ok(dupEdge === 0, 'Edge ids unique (' + dupEdge + ' collisions)');
+
+    /* ---- object-format edges also supported (import robustness) ---- */
+    var savedOld = window.TANDEM_OLD_FLOW;
+    window.TANDEM_OLD_FLOW = {
+      sections: [{ id: 'a', label: 'A', colour: '#111111' }],
+      nodes: [{ id: 'X', label: 'X', section: 'a' }, { id: 'Y', label: 'Y', section: 'a' }],
+      edges: [{ from: 'X', to: 'Y', label: 'objfmt' }]
+    };
+    var objFmt = S._builtIn('old', true);
+    window.TANDEM_OLD_FLOW = savedOld;
+    ok(objFmt.edges.length === 1 && objFmt.edges[0].source === 'X' && objFmt.edges[0].target === 'Y',
+      'Object-format {from,to} edges also parse');
+    ok(objFmt.edges[0].label === 'objfmt', 'Object-format edge label preserved');
+
+    /* ---- ensureBuiltIns + persistence ---- */
+    S.ensureBuiltIns();
+    var loaded = S.loadProject('old');
+    ok(!!loaded && loaded.objects.length === 42, 'ensureBuiltIns persists Old Flow with 42 objects');
+    ok(loaded.readonly === false, 'Persisted Old Flow is editable');
+    ok(!!localStorage.getItem('tfs-project-old'), 'localStorage key tfs-project-old written');
+    ok(!!localStorage.getItem('tfs-projects'), 'localStorage key tfs-projects written');
+
+    /* idempotency — running twice must not duplicate registry rows */
+    var before = S.listProjects().length;
+    S.ensureBuiltIns();
+    S.ensureBuiltIns();
+    ok(S.listProjects().length === before, 'ensureBuiltIns idempotent (no duplicate rows)');
+
+    /* edits to built-ins survive re-seed */
+    var p = S.loadProject('old');
+    p.objects[0].label = 'EDITED_MARKER';
+    S.saveProject(p);
+    S.ensureBuiltIns();
+    ok(S.loadProject('old').objects[0].label === 'EDITED_MARKER',
+      'ensureBuiltIns does not clobber user edits to Old Flow');
+
+    /* ---- CRUD ---- */
+    var np = S.createProject('Test Chart');
+    ok(!!np.id && np.objects.length === 0 && np.layers.length === 1, 'createProject makes blank project');
+    np.objects.push({ id: 'n1', type: 'rect', x: 0, y: 0, w: 100, h: 40, label: 'A', style: {}, layerId: 'layer-1', note: '' });
+    S.saveProject(np);
+    ok(S.loadProject(np.id).objects.length === 1, 'saveProject/loadProject round-trip');
+
+    var dup = S.duplicateProject(np.id, 'Test Copy');
+    ok(dup && dup.id !== np.id && dup.objects.length === 1, 'duplicateProject deep-copies');
+    dup.objects[0].label = 'CHANGED';
+    S.saveProject(dup);
+    ok(S.loadProject(np.id).objects[0].label === 'A', 'duplicate is independent of source (no shared refs)');
+
+    S.renameProject(np.id, 'Renamed');
+    ok(S.loadProject(np.id).name === 'Renamed', 'renameProject persists');
+    var regRow = S.listProjects().filter(function (x) { return x.id === np.id; })[0];
+    ok(regRow && regRow.name === 'Renamed', 'rename also updates registry row');
+
+    S.deleteProject(dup.id);
+    ok(!S.loadProject(dup.id), 'deleteProject removes project');
+    ok(S.listProjects().filter(function (x) { return x.id === dup.id; }).length === 0,
+      'deleteProject removes registry row');
+
+    /* duplicating a built-in yields an editable independent copy */
+    var dOld = S.duplicateProject('old', 'Old Copy');
+    ok(dOld && dOld.id !== 'old' && dOld.objects.length === 42 && dOld.readonly === false,
+      'Duplicating Old Flow gives editable 42-object copy');
+
+    /* ---- stats ---- */
+    var st = S.projectStats(S.loadProject('old'));
+    ok(st.nodes === 42 && st.edges === 57 && st.sections === 8,
+      'projectStats old = 42/57/8 (got ' + st.nodes + '/' + st.edges + '/' + st.sections + ')');
+    var stN = S.projectStats(S.loadProject('new'));
+    ok(stN.nodes === 34 && stN.edges === 42 && stN.sections === 8,
+      'projectStats new = 34/42/8 (got ' + stN.nodes + '/' + stN.edges + '/' + stN.sections + ')');
+    var stEmpty = S.projectStats(null);
+    ok(stEmpty.nodes === 0 && stEmpty.edges === 0, 'projectStats(null) safe');
+
+    /* ---- prefs + vault persistence ---- */
+    S.setPrefs({ editMode: false, grid: false, snap: true, minimap: false });
+    ok(S.getPrefs().grid === false && S.getPrefs().snap === true, 'prefs round-trip');
+    S.saveVaultNotes([{ id: 'n', title: 'T', body: '# hi', folder: 'General', tags: ['x'] }]);
+    S.saveVaultFolders(['General', 'Research']);
+    ok(S.getVaultNotes().length === 1, 'vault notes persist');
+    ok(S.getVaultFolders().indexOf('Research') >= 0, 'vault folders persist');
+
+    /* ---- reorder ---- */
+    var a = S.createProject('A'), b = S.createProject('B');
+    S.reorderProjects([b.id, a.id]);
+    var reg = S.listProjects();
+    var ia = reg.filter(function (x) { return x.id === a.id; })[0].order;
+    var ib = reg.filter(function (x) { return x.id === b.id; })[0].order;
+    ok(ib < ia, 'reorderProjects changes order');
+    ok(reg.filter(function (x) { return x.id === 'old'; }).length === 1,
+      'reorder retains unlisted projects (old still present)');
+
+    /* ---- backup round-trip (bug #9: import reported "0 note(s)") ---- */
+    downloads.length = 0;
+    var payload = S.exportBackup();
+    ok(payload && payload.type === 'tfs-backup', 'exportBackup returns tfs-backup payload');
+    ok(downloads.length === 1 && downloads[0].download === 'tandem-flow-studio-backup.json',
+      'exportBackup triggers a .json download (got ' + JSON.stringify(downloads.map(function (x) { return x.download; })) + ')');
+    ok(payload.projects.length >= 2, 'backup contains projects (' + payload.projects.length + ')');
+    var bOldP = payload.projects.filter(function (x) { return x.id === 'old'; })[0];
+    ok(!!bOldP && bOldP.objects && bOldP.objects.length === 42,
+      'backup embeds FULL old project (42 objects, not a registry stub)');
+    ok(payload.vaultNotes.length === 1, 'backup embeds vault notes (' + payload.vaultNotes.length + ')');
+    ok(payload.vaultFolders.indexOf('Research') >= 0, 'backup embeds vault folders');
+    ok(!!payload.prefs, 'backup embeds prefs');
+
+    /* restore into a wiped store via the real importJSON path */
+    var blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+    var file = new File([blob], 'backup.json', { type: 'application/json' });
+    localStorage.clear();
+    return S.importJSON(file).then(function (res) {
+      ok(res.type === 'backup', 'importJSON detects backup payload');
+      ok(res.count >= 2, 'importJSON restored ' + res.count + ' project(s)');
+      ok(res.notes === 1, 'importJSON reports 1 note (bug #9: was reporting 0) — got ' + res.notes);
+      ok(S.getVaultNotes().length === 1, 'vault notes actually restored');
+      ok(S.getVaultFolders().indexOf('Research') >= 0, 'vault folders actually restored');
+      var rOld = S.loadProject('old');
+      ok(!!rOld && rOld.objects.length === 42, 'Old Flow restored with 42 objects');
+      ok(rOld.objects[0].label === 'EDITED_MARKER', 'restored project keeps edited content');
+      ok(S.getPrefs().snap === true, 'prefs restored');
+
+      /* single-project import */
+      var single = new File([new Blob([JSON.stringify({
+        name: 'Single', objects: [{ id: 'z', type: 'rect', x: 1, y: 1, w: 10, h: 10, label: 'Z', style: {}, layerId: 'layer-1' }], edges: []
+      })], { type: 'application/json' })], 'single.json');
+      return S.importJSON(single);
+    }).then(function (res2) {
+      ok(res2.type === 'project' && res2.count === 1, 'importJSON handles single project file');
+      ok(res2.project.id !== 'old', 'imported single project gets a fresh id');
+      ok(res2.project.layers && res2.project.layers.length >= 1, 'imported project gets a default layer');
+
+      /* v4-style source-format import (nodes + array edges) */
+      var v4 = new File([new Blob([JSON.stringify({
+        title: 'V4', sections: [{ id: 's', label: 'S', colour: '#222222' }],
+        nodes: [{ id: 'A', label: 'A', section: 's' }, { id: 'B', label: 'B', section: 's' }],
+        edges: [['A', 'B']]
+      })], { type: 'application/json' })], 'v4.json');
+      return S.importJSON(v4);
+    }).then(function (res3) {
+      ok(res3.type === 'project', 'importJSON converts v4 source format');
+      ok(res3.project.objects.length === 2, 'v4 import -> 2 objects (got ' + res3.project.objects.length + ')');
+      ok(res3.project.edges.length === 1 && res3.project.edges[0].source === 'A',
+        'v4 import converts array edges to objects');
+      ok(window.TANDEM_OLD_FLOW && window.TANDEM_OLD_FLOW.nodes.length === 42,
+        'v4 import restores global TANDEM_OLD_FLOW (no leak)');
+
+      /* rejects junk */
+      var junk = new File([new Blob(['{"hello":"world"}'], { type: 'application/json' })], 'junk.json');
+      return S.importJSON(junk).then(
+        function () { ok(false, 'importJSON rejects invalid file'); },
+        function () { ok(true, 'importJSON rejects invalid file'); }
+      );
+    }).then(function () {
+      return { passed: passed, failed: failed, failures: failures.slice(), log: log.slice() };
+    });
+  }
+
+  /* Report to the runner (and to the page, for eyeballing in a real browser). */
+  function publish(out) {
+    document.getElementById('results').textContent = JSON.stringify(out);
+    document.getElementById('log').textContent = out.state === 'done'
+      ? 'pass1 ' + out.pass1.passed + '/' + (out.pass1.passed + out.pass1.failed) +
+        '  pass2 ' + out.pass2.passed + '/' + (out.pass2.passed + out.pass2.failed) +
+        '  ' + out.verdict + '\n\n' + (out.log || []).join('\n')
+      : 'ERROR ' + out.error;
+    // fetch is stubbed nowhere here; XHR keeps this independent of the app code
+    try {
+      var x = new XMLHttpRequest();
+      x.open('POST', '/__results', true);
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.send(JSON.stringify(out));
+    } catch (e) { /* running standalone in a browser — DOM output is enough */ }
+  }
+
+  /* Two independent passes; 2/2 required */
+  run().then(function (r1) {
+    return run().then(function (r2) {
+      var ok2 = r1.failed === 0 && r2.failed === 0;
+      publish({
+        state: 'done',
+        suite: 'backend',
+        pass1: { passed: r1.passed, failed: r1.failed, failures: r1.failures },
+        pass2: { passed: r2.passed, failed: r2.failed, failures: r2.failures },
+        deterministic: r1.passed === r2.passed && r1.failed === r2.failed,
+        verdict: ok2 ? '2/2 PASS' : 'FAIL',
+        log: r2.log
+      });
+    });
+  }).catch(function (e) {
+    publish({
+      state: 'error', suite: 'backend',
+      error: String(e && e.stack || e),
+      partial: { passed: passed, failed: failed, failures: failures }
+    });
+  });
+})();
+</script>
+</body>
+</html>
